@@ -40,6 +40,10 @@ import org.apache.catalina.startup.TomcatBaseTest;
 
 public class TestHttp11InputBuffer extends TomcatBaseTest {
 
+    private static final String CR = "\r";
+    private static final String LF = "\n";
+    private  static final String CRLF = CR + LF;
+
     /**
      * Test case for https://bz.apache.org/bugzilla/show_bug.cgi?id=48839
      */
@@ -142,13 +146,13 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
-    public void testBug51557Separators() throws Exception {
+    public void testBug51557SeparatorsInName() throws Exception {
         char httpSeparators[] = new char[] {
                 '\t', ' ', '\"', '(', ')', ',', '/', ':', ';', '<',
                 '=', '>', '?', '@', '[', '\\', ']', '{', '}' };
 
         for (char s : httpSeparators) {
-            doTestBug51557Char(s);
+            doTestBug51557CharInName(s);
             tearDown();
             setUp();
         }
@@ -156,13 +160,42 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
 
     @Test
-    public void testBug51557Ctl() throws Exception {
+    public void testBug51557CtlInName() throws Exception {
         for (int i = 0; i < 31; i++) {
-            doTestBug51557Char((char) i);
+            doTestBug51557CharInName((char) i);
             tearDown();
             setUp();
         }
-        doTestBug51557Char((char) 127);
+        doTestBug51557CharInName((char) 127);
+    }
+
+
+    @Test
+    public void testBug51557CtlInValue() throws Exception {
+        for (int i = 0; i < 31; i++) {
+            if (i == '\t') {
+                // TAB is allowed
+                continue;
+            }
+            if (i == '\n') {
+                // LF is the optional line terminator
+                continue;
+            }
+            doTestBug51557InvalidCharInValue((char) i);
+            tearDown();
+            setUp();
+        }
+        doTestBug51557InvalidCharInValue((char) 127);
+    }
+
+
+    @Test
+    public void testBug51557ObsTextInValue() throws Exception {
+        for (int i = 128; i < 255; i++) {
+            doTestBug51557ValidCharInValue((char) i);
+            tearDown();
+            setUp();
+        }
     }
 
 
@@ -205,7 +238,7 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
     }
 
 
-    private void doTestBug51557Char(char s) {
+    private void doTestBug51557CharInName(char s) {
         Bug51557Client client =
             new Bug51557Client("X-Bug" + s + "51557", "invalid");
 
@@ -214,6 +247,29 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
         assertEquals("abcd", client.getResponseBody());
         assertTrue(client.isResponseBodyOK());
     }
+
+
+    private void doTestBug51557InvalidCharInValue(char s) {
+        Bug51557Client client =
+            new Bug51557Client("X-Bug51557-Invalid", "invalid" + s + "invalid");
+
+        client.doRequest();
+        assertTrue("Testing [" + (int) s + "]", client.isResponse200());
+        assertEquals("Testing [" + (int) s + "]", "abcd", client.getResponseBody());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    private void doTestBug51557ValidCharInValue(char s) {
+        Bug51557Client client =
+            new Bug51557Client("X-Bug51557-Valid", "valid" + s + "valid");
+
+        client.doRequest();
+        assertTrue("Testing [" + (int) s + "]", client.isResponse200());
+        assertEquals("Testing [" + (int) s + "]", "valid" + s + "validabcd", client.getResponseBody());
+        assertTrue(client.isResponseBodyOK());
+    }
+
 
     /**
      * Bug 51557 test client.
@@ -549,7 +605,14 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
     @Test
     public void testInvalidMethod() {
 
-        InvalidMethodClient client = new InvalidMethodClient();
+        String[] request = new String[1];
+        request[0] =
+            "GET" + (char) 0 + " /test HTTP/1.1" + CRLF +
+            "Host: localhost:8080" + CRLF +
+            "Connection: close" + CRLF +
+            CRLF;
+
+        InvalidClient client = new InvalidClient(request);
 
         client.doRequest();
         assertTrue(client.getResponseLine(), client.isResponse400());
@@ -557,48 +620,243 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
     }
 
 
-    /**
-     * Bug 48839 test client.
+    @Test
+    public void testInvalidHttp09() {
+
+        String[] request = new String[1];
+        request[0] = "GET /test" + CR + " " + LF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
+    public void testInvalidEndOfRequestLine01() {
+
+        String[] request = new String[1];
+        request[0] =
+                "GET /test HTTP/1.1" + CR +
+                "Host: localhost:8080" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    @Test
+    public void testInvalidHeader01() {
+        getTomcatInstance().getConnector().setProperty("rejectIllegalHeader", "true");
+
+        String[] request = new String[1];
+        request[0] =
+                "GET /test HTTP/1.1" + CRLF +
+                "Host: localhost:8080" + CRLF +
+                CR + "X-Header: xxx" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    /*
+     * A header line that starts with a bare CR is not a valid header. With the
+     * default configuration (invalid headers are ignored rather than rejected)
+     * it must be ignored rather than having the CR silently dropped and the
+     * rest of the line processed as a header.
      */
-    private class InvalidMethodClient extends SimpleHttpClient {
+    @Test
+    public void testInvalidHeaderLeadingBareCRIgnored() throws Exception {
 
-        private Exception doRequest() {
+        Tomcat tomcat = getTomcatInstance();
 
-            Tomcat tomcat = getTomcatInstance();
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "HeaderNames", new HeaderNamesServlet());
+        root.addServletMappingDecoded("/test", "HeaderNames");
 
-            tomcat.addContext("", TEMP_DIR);
+        tomcat.start();
 
-            try {
-                tomcat.start();
-                setPort(tomcat.getConnector().getLocalPort());
+        HeaderNamesClient client = new HeaderNamesClient();
+        client.setPort(getPort());
+        client.setRequest(new String[] {
+                "GET /test HTTP/1.1" + CRLF +
+                "Host: localhost:8080" + CRLF +
+                CR + "X-Smuggled: xxx" + CRLF +
+                "X-Valid: yyy" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF });
 
-                // Open connection
-                connect();
+        client.connect();
+        client.processRequest();
+        client.disconnect();
 
-                String[] request = new String[1];
-                request[0] =
-                    "GET" + (char) 0 + " /test HTTP/1.1" + CRLF +
-                    "Host: localhost:8080" + CRLF +
-                    "Connection: close" + CRLF +
-                    CRLF;
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.getResponseBody(), client.isResponseBodyOK());
+        assertFalse(client.getResponseBody(), client.getResponseBody().contains("[x-smuggled]"));
+        assertTrue(client.getResponseBody(), client.getResponseBody().contains("[x-valid]"));
+    }
 
-                setRequest(request);
-                processRequest(); // blocks until response has been read
 
-                // Close the connection
-                disconnect();
-            } catch (Exception e) {
-                return e;
-            }
-            return null;
-        }
+    /*
+     * A bare CR within a header value is not a valid line terminator. The
+     * header must be ignored rather than the CR being dropped and the value
+     * being joined with the following bytes.
+     */
+    @Test
+    public void testInvalidHeaderValueBareCRIgnored() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "HeaderNames", new HeaderNamesServlet());
+        root.addServletMappingDecoded("/test", "HeaderNames");
+
+        tomcat.start();
+
+        // Send the request with the bare CR at the end of a packet so the
+        // remainder of the value arrives in a separate read
+        HeaderNamesClient client = new HeaderNamesClient();
+        client.setPort(getPort());
+        client.setRequestPause(200);
+        client.setRequest(new String[] {
+                "GET /test HTTP/1.1" + CRLF +
+                "Host: localhost:8080" + CRLF +
+                "X-Invalid: aaa" + CR,
+                "bbb" + CRLF +
+                "X-Valid: yyy" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF });
+
+        client.connect();
+        client.processRequest();
+        client.disconnect();
+
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.getResponseBody(), client.isResponseBodyOK());
+        assertFalse(client.getResponseBody(), client.getResponseBody().contains("[x-invalid]"));
+        assertTrue(client.getResponseBody(), client.getResponseBody().contains("[x-valid]"));
+    }
+
+
+    @Test
+    public void testHttp09HeadersNotParsed() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "HeaderNames", new HeaderNamesServlet());
+        root.addServletMappingDecoded("/test", "HeaderNames");
+
+        tomcat.start();
+
+        // An HTTP/0.9 request has no headers. Anything after the request line
+        // (here terminated by the permitted bare LF) must not be parsed as
+        // headers.
+        HeaderNamesClient client = new HeaderNamesClient();
+        client.setPort(getPort());
+        client.setUseHttp09(true);
+        client.setRequest(new String[] {
+                "GET /test" + LF +
+                "X-Smuggled: xxx" + CRLF +
+                CRLF });
+
+        client.connect();
+        client.processRequest();
+        client.disconnect();
+
+        assertEquals("OK", client.getResponseBody());
+    }
+
+
+    @Test
+    public void testHttp09AfterHttp11() throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "HeaderNames", new HeaderNamesServlet());
+        root.addServletMappingDecoded("/test", "HeaderNames");
+
+        tomcat.start();
+
+        // HTTP/1.1 request first so that the processor (and its input buffer)
+        // is recycled and then re-used for the following HTTP/0.9 request
+        HeaderNamesClient client = new HeaderNamesClient();
+        client.setPort(getPort());
+        client.setRequest(new String[] {
+                "GET /test HTTP/1.1" + CRLF +
+                "Host: localhost:8080" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF });
+
+        client.connect();
+        client.processRequest();
+        client.disconnect();
+
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertTrue(client.isResponseBodyOK());
+
+        // The HTTP/0.9 request must still be recognised as such
+        client = new HeaderNamesClient();
+        client.setPort(getPort());
+        client.setUseHttp09(true);
+        client.setRequest(new String[] { "GET /test" + CRLF });
+
+        client.connect();
+        client.processRequest();
+        client.disconnect();
+
+        assertEquals("OK", client.getResponseBody());
+    }
+
+
+    private static class HeaderNamesClient extends SimpleHttpClient {
 
         @Override
         public boolean isResponseBodyOK() {
             if (getResponseBody() == null) {
                 return false;
             }
+            if (!getResponseBody().startsWith("OK")) {
+                return false;
+            }
             return true;
+        }
+    }
+
+
+    /**
+     * Writes "OK" followed by the name of every request header received.
+     */
+    private static class HeaderNamesServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+
+            PrintWriter out = resp.getWriter();
+
+            out.print("OK");
+            Enumeration<String> names = req.getHeaderNames();
+            while (names.hasMoreElements()) {
+                out.print("[" + names.nextElement() + "]");
+            }
         }
     }
 
@@ -672,6 +930,166 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
 
         client.doRequest();
         assertTrue(client.getResponseLine(), client.isResponse200());
+    }
+
+
+    /*
+     * A bare CR inside the content-length value used to be silently dropped
+     * so "12\r34" was processed as a content-length of 1234.
+     */
+    @Test
+    public void testInvalidContentLength03() {
+        doTestInvalidContentLength("12\r34");
+    }
+
+
+    @Test
+    public void testInvalidContentLength04() {
+        getTomcatInstance().getConnector().setProperty("rejectIllegalHeader", "true");
+        doTestInvalidContentLength("12\r34");
+    }
+
+
+    @Test
+    public void testInvalidContentLength05() {
+        doTestInvalidContentLength("1\r");
+    }
+
+
+    /*
+     * The content-length header is split across two reads so header parsing
+     * has to resume part way through the invalid value.
+     */
+    @Test
+    public void testInvalidContentLengthSplit01() {
+        doTestInvalidContentLengthSplit("12\u0007", "34");
+    }
+
+
+    @Test
+    public void testInvalidContentLengthSplit02() {
+        doTestInvalidContentLengthSplit("12\r", "34");
+    }
+
+
+    private void doTestInvalidContentLengthSplit(String valueStart, String valueEnd) {
+        String[] request = new String[2];
+        request[0] =
+                "POST /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "Content-Length: " + valueStart;
+        request[1] =
+                valueEnd + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request);
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse400());
+        assertTrue(client.isResponseBodyOK());
+    }
+
+
+    /*
+     * A CRLF split across two reads is still a valid line terminator.
+     */
+    @Test
+    public void testValidHeaderValueSplit() {
+        String[] request = new String[2];
+        request[0] =
+                "GET /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "X-Bug48839: abcd\r";
+        request[1] =
+                "\n" +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request, new Bug48839Servlet());
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertEquals("abcd", client.getResponseBody());
+    }
+
+
+    /*
+     * Invalid values for other headers are not fatal unless
+     * rejectIllegalHeader is enabled. The invalid header (and only the
+     * invalid header) is removed.
+     */
+    @Test
+    public void testInvalidHeaderValue01() {
+        doTestInvalidHeaderValue(false, "ef\u0007gh");
+    }
+
+
+    @Test
+    public void testInvalidHeaderValue02() {
+        doTestInvalidHeaderValue(false, "ef\rgh");
+    }
+
+
+    @Test
+    public void testInvalidHeaderValue03() {
+        doTestInvalidHeaderValue(true, "ef\u0007gh");
+    }
+
+
+    @Test
+    public void testInvalidHeaderValue04() {
+        doTestInvalidHeaderValue(true, "ef\rgh");
+    }
+
+
+    private void doTestInvalidHeaderValue(boolean rejectIllegalHeader,
+            String headerValue) {
+        getTomcatInstance().getConnector().setProperty(
+                "rejectIllegalHeader", Boolean.toString(rejectIllegalHeader));
+
+        String[] request = new String[1];
+        request[0] =
+                "GET /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "X-Bug48839: abcd" + SimpleHttpClient.CRLF +
+                "X-Bug48839: " + headerValue + SimpleHttpClient.CRLF +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request, new Bug48839Servlet());
+
+        client.doRequest();
+        if (rejectIllegalHeader) {
+            assertTrue(client.getResponseLine(), client.isResponse400());
+        } else {
+            assertTrue(client.getResponseLine(), client.isResponse200());
+            assertEquals("abcd", client.getResponseBody());
+        }
+    }
+
+
+    /*
+     * Valid header values that must still be accepted: obs-text, HT, CRLF and
+     * bare LF line terminators.
+     */
+    @Test
+    public void testValidHeaderValue() {
+        String[] request = new String[1];
+        request[0] =
+                "GET /test HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: localhost:8080" + SimpleHttpClient.CRLF +
+                "X-Bug48839: ab\u00e9cd" + SimpleHttpClient.CRLF +
+                "X-Bug48839: ef\tgh\n" +
+                "Content-Length: 0\n" +
+                "Connection: close" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF;
+
+        InvalidClient client = new InvalidClient(request, new Bug48839Servlet());
+
+        client.doRequest();
+        assertTrue(client.getResponseLine(), client.isResponse200());
+        assertEquals("ab\u00e9cdef\tgh", client.getResponseBody());
     }
 
 
@@ -761,9 +1179,15 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
     private class InvalidClient extends SimpleHttpClient {
 
         private final String[] request;
+        private final HttpServlet servlet;
 
         public InvalidClient(String[] request) {
+            this(request, new TesterServlet());
+        }
+
+        public InvalidClient(String[] request, HttpServlet servlet) {
             this.request = request;
+            this.servlet = servlet;
         }
 
         private Exception doRequest() {
@@ -771,7 +1195,7 @@ public class TestHttp11InputBuffer extends TomcatBaseTest {
             Tomcat tomcat = getTomcatInstance();
 
             Context root = tomcat.addContext("", TEMP_DIR);
-            Tomcat.addServlet(root, "test", new TesterServlet());
+            Tomcat.addServlet(root, "test", servlet);
             root.addServletMappingDecoded("/test", "test");
 
             try {
